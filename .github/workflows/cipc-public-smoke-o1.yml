@@ -1,0 +1,324 @@
+name: C-IPC public upstream CPU -O1 controlled smoke test
+'on':
+  workflow_dispatch:
+    inputs:
+      export_artifact:
+        description: 'Only enable after verifying available free artifact storage; one-day retention'
+        type: boolean
+        default: false
+      export_module:
+        description: 'Optional compiled public module; only after reviewing upstream redistribution notices and free storage'
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: cipc-public-smoke-single
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Build only JGSL and test upstream examples once
+        id: ci
+        shell: bash
+        env:
+          EXPORT_ARTIFACT: ${{ inputs.export_artifact }}
+          EXPORT_MODULE: ${{ inputs.export_module }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 /tmp/cipc-public-smoke-results
+          /usr/bin/python3 -I - <<'PY'
+          import hashlib, json, math, os, pathlib, re, shlex, shutil, signal, subprocess, sys, sysconfig, tempfile, time
+          P=pathlib.Path
+          SOURCE='9c6cbe3a5bef09a967ca8d420056adfafdf1fc9a'
+          UPSTREAM='https://github.com/ipc-sim/Codim-IPC.git'
+          LOCKS={
+              'amgcl':('https://github.com/ddemidov/amgcl.git','0fe1ba04c72e2d106246b11b8ee16fb0f636ce05'),
+              'Kokkos':('https://github.com/kokkos/kokkos.git','7933c2e4b9c83a4d99101acbf2ae06a1115f50d5'),
+              'Cabana':('https://github.com/Liby99/Cabana','c33c8a00b42560129e9953eac0d0f4109624c90d'),
+              'Kokkos_kernels':('https://github.com/kokkos/kokkos-kernels','07a60bcc136d4db46f1a05102762a0a17c07049f'),
+          }
+          GIB=1024**3; T0=time.monotonic(); DEADLINE=T0+43.5*60 # hard job 45 min; reserve 1.5 min for reporting
+          BUILD_DEADLINE=T0+20*60; PHASE_DEADLINE=BUILD_DEADLINE; PHASE='build_and_import'
+          OUT=P('/tmp/cipc-public-smoke-results'); WORK=P(tempfile.mkdtemp(prefix='cipc-public-smoke-')); SRC=WORK/'source'; BUILD=SRC/'build'
+          WANT_ART=os.environ.get('EXPORT_ARTIFACT')=='true'; WANT_MODULE=WANT_ART and os.environ.get('EXPORT_MODULE')=='true'
+          # Deliberately not inheriting GitHub tokens, actor, repo name, runner environment, home configs, SSH agent, proxies or other secrets.
+          # All commands operate on this newly-created public-source workspace only.
+          ENV={'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','HOME':str(WORK/'home'),'LANG':'C.UTF-8','LC_ALL':'C.UTF-8','DEBIAN_FRONTEND':'noninteractive','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','GIT_TERMINAL_PROMPT':'0','OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','VECLIB_MAXIMUM_THREADS':'1','CMAKE_BUILD_PARALLEL_LEVEL':'1','PYTHONNOUSERSITE':'1','PYTHONUNBUFFERED':'1'}
+          (WORK/'home').mkdir()
+          result={'scope':'Public upstream source and public run/performance smoke only; no private inputs. Not BVH/CCD, material or collision certification. Actual OBJ trajectories are not retained in the default exported evidence; output hashes do not permit independent geometry audit.', 'geometry_certified':False, 'bvh_ccd_run':False, 'independent_mesh_archive_exported':False, 'source':{'url':UPSTREAM,'commit':SOURCE},'dependency_locks':{k:{'url':u,'commit':c} for k,(u,c) in LOCKS.items()},'stages':{},'guard':{'mem_min_bytes':GIB,'mem_consecutive_seconds':5,'disk_min_bytes':3*GIB,'work_timeout_seconds':2610,'setup_configure_build_import_max_seconds':1200,'combined_official_smoke_max_seconds':1500,'job_timeout_minutes':45},'mem_available_min_bytes':None,'disk_free_min_bytes':None,'membrane_status':'NOT_RUN','rotating_sphere_status':'NOT_RUN','binary_export':'NOT_REQUESTED','artifact_requested':WANT_ART,'optimization_experiment':{'JGSL_target_last_optimization':'-O1','baseline':'-O0','dependency_options_unchanged':True},'status':'NOT_RUN'}
+          log_excerpt=[]
+          class StageFailure(Exception): pass
+          class WatchedStop(StageFailure): pass
+          def require(ok, code):
+              if not ok: raise StageFailure(code)
+          def sha(p):
+              h=hashlib.sha256()
+              with open(p,'rb') as f:
+                  for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+              return h.hexdigest()
+          def memory():
+              d={}
+              for line in P('/proc/meminfo').read_text().splitlines():
+                  k,v=line.split(':',1)
+                  if k in ('MemTotal','MemAvailable'):d[k]=int(v.split()[0])*1024
+              return d['MemTotal'],d['MemAvailable']
+          def resources():
+              total,available=memory(); disk=min(shutil.disk_usage(x).free for x in ('/',str(WORK),str(OUT)))
+              for key,val in [('mem_available_min_bytes',available),('disk_free_min_bytes',disk)]:
+                  if result[key] is None or val<result[key]:result[key]=val
+              return total,available,disk
+          def check_idle():
+              _,a,d=resources()
+              if time.monotonic()>=DEADLINE: raise WatchedStop('TOTAL_WORK_TIMEOUT')
+              if time.monotonic()>=PHASE_DEADLINE: raise WatchedStop('PHASE_TIME_LIMIT_'+PHASE)
+              if a<GIB: raise WatchedStop('MEMORY_BELOW_1GIB_AT_STAGE_ENTRY')
+              if d<3*GIB: raise WatchedStop('DISK_BELOW_3GIB')
+          def redact(s):
+              # Private paths cannot enter this isolated workflow; still redact runner/home/temporary-source paths and likely credentials.
+              s=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',s).replace(str(WORK),'<PUBLIC_WORK>').replace(str(OUT),'<PUBLIC_RESULTS>')
+              s=re.sub(r'(?i)(?:/home/|/Users/|[A-Z]:\\Users\\)[^\s\"\']+','<HOME_PATH>',s)
+              s=re.sub(r'https?://[^/\s@]+@','https://<REDACTED>@',s)
+              s=re.sub(r'(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b','<EMAIL>',s)
+              s=re.sub(r'(?i)(token|password|authorization|secret)(\s*[=:]\s*)\S+',r'\1\2<REDACTED>',s)
+              return s[:1500]
+          def selected_log(stage, p):
+              # Keep bounded recognizable technical lines, never arbitrary env dump/raw packet/user logs.
+              allow=re.compile(r'error|failed|killed|terminated|undefined reference|built target JGSL|linear solver|advance dt with|total PN iteration count|fatal|traceback|JGSL_IMPORT_OK',re.I)
+              keep=[]; count=0
+              if p.exists():
+                  with p.open(errors='replace') as f:
+                      for line in f:
+                          if allow.search(line):
+                              count+=1
+                              if len(keep)<12:keep.append(redact(line.rstrip()))
+                              else:
+                                  keep.append(redact(line.rstrip()))
+                                  if len(keep)>64:del keep[12]
+              if keep: log_excerpt.append(f'[{stage}] selected technical lines {count}\n'+'\n'.join(keep))
+          def stop_group(p, root=False):
+              # Only process session created below; no killall/pkill or system-wide process scan.
+              if p.pid==os.getpgrp(): raise RuntimeError('unsafe target group')
+              for sig in (signal.SIGTERM,signal.SIGKILL):
+                  try:
+                      if root:
+                          subprocess.run(['/usr/bin/sudo','-n','/bin/kill','-'+sig.name.removeprefix('SIG'),'--',str(-p.pid)],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=4)
+                      else:os.killpg(p.pid,sig)
+                  except (ProcessLookupError,PermissionError,subprocess.TimeoutExpired):pass
+                  if sig==signal.SIGTERM:time.sleep(2)
+              try:p.wait(timeout=5)
+              except subprocess.TimeoutExpired:pass
+          def run(stage,args,cwd=WORK,verify=True,root=False,stage_deadline=None):
+              check_idle(); target=WORK/(stage+'.log'); start=time.monotonic(); reason=None; low_since=None; code=None
+              end=min(DEADLINE,PHASE_DEADLINE,stage_deadline or DEADLINE)
+              with target.open('xb') as f:
+                  p=subprocess.Popen(args,cwd=cwd,env=ENV,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
+                  try:
+                      while True:
+                          code=p.poll(); now=time.monotonic(); _,avail,disk=resources()
+                          if code is not None:break
+                          if disk<3*GIB:reason='DISK_BELOW_3GIB';break
+                          if avail<GIB:
+                              if low_since is None:low_since=now
+                              if now-low_since>=5:reason='MEM_AVAILABLE_BELOW_1GIB_5S';break
+                          else:low_since=None
+                          if now>=end:reason='TIME_LIMIT';break
+                          time.sleep(.5)
+                      if reason:stop_group(p,root);code=p.poll()
+                  except BaseException:
+                      stop_group(p,root);raise
+              result['stages'][stage]={'exit_code':code,'elapsed_seconds':round(time.monotonic()-start,3),'phase':PHASE,'guard_stop':reason,'log_bytes':target.stat().st_size,'log_sha256':sha(target)}
+              selected_log(stage,target)
+              print(stage, json.dumps(result['stages'][stage]),flush=True)
+              if verify and (code!=0 or reason):raise StageFailure(stage+'_'+(reason or f'EXIT_{code}'))
+              return code,reason,target
+          def git_text(stage,args,cwd):
+              c,r,p=run(stage,['git']+args,cwd)
+              return p.read_text(errors='strict').strip()
+          def patch_source():
+              # Exactly the proven low-memory target-only build patch, plus pins for upstream's four already-declared dependencies.
+              c=SRC/'CMakeLists.txt'; s=c.read_text(); old='pybind11_add_module(JGSL Library/EXPORTER.cpp\n  Library/Math/Distance/EVCTCD/CTCD.cpp)'
+              require(s.count(old)==1,'UNEXPECTED_JGSL_SOURCE_TEMPLATE')
+              new='pybind11_add_module(JGSL NO_EXTRAS Library/EXPORTER.cpp\n  Library/Math/Distance/EVCTCD/CTCD.cpp)\nset_property(TARGET JGSL PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)\ntarget_compile_options(JGSL PRIVATE -O1 -g0 -fno-lto --param=ggc-min-expand=10 --param=ggc-min-heapsize=32768)'
+              c.write_text(s.replace(old,new))
+              ext=SRC/'Externals/CMakeLists.txt'; e=ext.read_text()
+              for name,(url,commit) in LOCKS.items():
+                  pattern=rf'(download_project\(\s*PROJ\s+{re.escape(name)}\s+GIT_REPOSITORY\s+{re.escape(url)}[^\n]*\n)(\s*GIT_TAG[^\n]*\n)?(\s*UPDATE_DISCONNECTED\s+1\s*\))'
+                  e,n=re.subn(pattern,lambda m:m.group(1)+'        GIT_TAG '+commit+'\n'+m.group(3),e)
+                  require(n==1,'UNEXPECTED_DEPENDENCY_TEMPLATE_'+name)
+              ext.write_text(e)
+              # No other source changes allowed; record the diff from verified official source.
+              diff=git_text('patch_diff',['diff','--no-ext-diff','--','CMakeLists.txt','Externals/CMakeLists.txt'],SRC)
+              changed=git_text('patch_paths',['diff','--name-only'],SRC).splitlines()
+              require(set(changed)=={'CMakeLists.txt','Externals/CMakeLists.txt'},'UNEXPECTED_CHANGED_FILES')
+              (OUT/'public-build-options.diff').write_text(redact(diff) if len(diff)<=1500 else '\n'.join(redact(l) for l in diff.splitlines())+'\n')
+          def verify_cache_and_flags():
+              ca=(BUILD/'CMakeCache.txt').read_text(); values={}
+              for line in ca.splitlines():
+                  hit=re.match(r'([^/#][^:]*):[^=]+=(.*)$',line)
+                  if hit:values[hit[1]]=hit[2]
+              for k,v in {'LINEAR_SOLVER':'EIGEN','CMAKE_BUILD_TYPE':'Release','CMAKE_DISABLE_FIND_PACKAGE_CUDA':'ON','ENABLE_AMGCL_CUDA':'OFF','PYTHON_EXECUTABLE':'/usr/bin/python3'}.items():require(values.get(k)==v,'CMAKE_CACHE_MISMATCH_'+k)
+              require(values.get('Kokkos_ENABLE_CUDA','OFF').upper() in ('OFF','FALSE','0'),'KOKKOS_CUDA_ENABLED')
+              cc=json.loads((BUILD/'compile_commands.json').read_text())
+              mandatory=['-O1','-g0','-fno-lto','--param=ggc-min-expand=10','--param=ggc-min-heapsize=32768','-mavx2','-mfma','-mbmi2']
+              verified_targets={}
+              for target in ('Library/EXPORTER.cpp','Library/Math/Distance/EVCTCD/CTCD.cpp'):
+                  j=[x for x in cc if str(P(x['file'])).endswith('/'+target)];require(len(j)==1,'JGSL_COMPILE_COMMAND_NOT_UNIQUE_'+P(target).name)
+                  f=j[0].get('arguments') or shlex.split(j[0]['command']);opt=[x for x in f if re.fullmatch(r'-O(?:[0-9szg]|fast)',x)]
+                  require(opt and opt[-1]=='-O1' and all(x in f for x in mandatory),'JGSL_COMPILE_FLAGS_MISMATCH_'+P(target).name)
+                  require(not any(x.startswith('-flto') or x=='-fno-fat-lto-objects' or x.startswith('-g') and x!='-g0' or x in ('-ffast-math','-funsafe-math-optimizations','-ffinite-math-only','-Ofast') for x in f),'JGSL_UNEXPECTED_LTO_DEBUG_OR_FAST_MATH_'+P(target).name)
+                  verified_targets[target]={'last_opt':opt[-1],'opt_sequence':opt,'target_required_flags_present':True,'no_unexpected_fast_math':True}
+              link=shlex.split((BUILD/'CMakeFiles/JGSL.dir/link.txt').read_text());require(not any(x.startswith('-flto') for x in link),'JGSL_LINK_LTO_PRESENT')
+              # Check target-specific patch didn't bleed into dependency compilation.
+              other=[shlex.split(x['command']) if 'command' in x else x['arguments'] for x in cc if '/Kokkos' in x['file'] or '/Cabana' in x['file'] or '/amgcl' in x['file']]
+              require(other and not any('--param=ggc-min-expand=10' in a for a in other),'DEPENDENCY_FLAGS_UNEXPECTED')
+              result['flags_verified']={'cache':{k:values[k] for k in ('LINEAR_SOLVER','CMAKE_BUILD_TYPE','CMAKE_DISABLE_FIND_PACKAGE_CUDA','ENABLE_AMGCL_CUDA','PYTHON_EXECUTABLE')},'last_exporter_optimization':verified_targets['Library/EXPORTER.cpp']['last_opt'],'target_compile_verification':verified_targets,'required_flags':mandatory,'compile_no_enabled_lto':True,'link_no_enabled_lto':True,'dependency_target_local_flags':True}
+          def obj(p):
+              v=[];faces=[]
+              with p.open() as f:
+                  for line in f:
+                      q=line.split()
+                      if not q:continue
+                      if q[0]=='v':
+                          require(len(q)>=4,'MALFORMED_OBJ_VERTEX');p3=tuple(map(float,q[1:4]));require(all(math.isfinite(x) for x in p3),'NONFINITE_OBJ');v.append(p3)
+                      elif q[0]=='f':
+                          require(len(q)==4,'NONTRIANGULAR_OBJ');faces.append(tuple(int(x.split('/')[0]) for x in q[1:]))
+              require(v and faces and all(1<=i<=len(v) for t in faces for i in t),'INVALID_OBJ_TOPOLOGY')
+              return v,faces
+          def assess_example(folder,raw_log,required):
+              # Official code writes shell0.obj before stepping, then sequential shell1..N.
+              files={int(m.group(1)):p for p in folder.glob('shell*.obj') if (m:=re.fullmatch(r'shell(\d+)\.obj',p.name))}
+              if 0 not in files:return {'contiguous_completed_frames':0,'full_required_frames':required,'smoke_motion_log_criteria_met':False}
+              # The first two official inputs are the sphere and a second square21; final input is square21 cloth.
+              # Calculate from source public mesh rather than assume count/order.
+              base=SRC/'Projects/FEMShell/input'; ns=len(obj(base/'sphere1K_0.3.obj')[0]); nc=len(obj(base/'square21.obj')[0]); initial,top=obj(files[0]);require(len(initial)==ns+2*nc,'UNEXPECTED_COMBINED_MESH_COUNTS');rest=initial[-nc:]
+              end=0; maximum=0.; max_edge_delta=0.; rest_edges={tuple(sorted((i-1-(ns+nc),j-1-(ns+nc)))) for t in top if min(t)>ns+nc for i,j in ((t[0],t[1]),(t[1],t[2]),(t[2],t[0]))}
+              require(rest_edges,'NO_UPPER_CLOTH_EDGES')
+              for k in range(1,required+1):
+                  if k not in files:break
+                  vv,tt=obj(files[k]);require(len(vv)==len(initial) and tt==top,'FRAME_TOPOLOGY_CHANGED');cur=vv[-nc:]
+                  maximum=max(maximum,max(math.dist(a,b) for a,b in zip(rest,cur)))
+                  max_edge_delta=max(max_edge_delta,max(abs(math.dist(cur[i],cur[j])-math.dist(rest[i],rest[j])) for i,j in rest_edges));end=k
+              dt_count=0;dt_sum=0.;pn=[]
+              with raw_log.open(errors='replace') as f:
+                  for l in f:
+                      s=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',l)
+                      m=re.search(r'Advance dt with\s+([0-9.eE+-]+)',s)
+                      if m:
+                          d=float(m.group(1));require(math.isfinite(d) and d>0,'INVALID_TIME_STEP');dt_sum+=d;dt_count+=1
+                      m=re.search(r'Total PN iteration count:\s*(\d+)',s)
+                      if m:pn.append(int(m.group(1)))
+              complete=end==required and set(files)==set(range(required+1))
+              physics_ok=end>0 and maximum>1e-8 and max_edge_delta>1e-10 and bool(pn) and max(pn)>0 and dt_count>=end and dt_sum+1e-8>=end*.04
+              return {'contiguous_completed_frames':end,'full_required_frames':required,'complete_exact_obj_sequence':complete,'upper_cloth_vertices':nc,'upper_cloth_displacement_max_m':maximum,'upper_cloth_edge_length_change_max_m':max_edge_delta,'finite_geometry_and_unchanged_topology':True,'positive_step_count':dt_count,'logged_advanced_seconds':dt_sum,'pn_log_count':len(pn),'pn_iterations_cumulative_max':max(pn) if pn else None,'smoke_motion_log_criteria_met':bool(physics_ok),'complete_full_smoke_output_sequence':bool(complete and physics_ok),'simulated_output_time_s':end*.04,'output_hashes':{str(i):sha(files[i]) for i in range(end+1)}}
+          def run_example(stage,script,args,required):
+              root=SRC/'Projects/FEMShell'; folder=root/'output'/script.removesuffix('.py')/'_'.join(args)
+              require(not folder.exists(),'EXAMPLE_OUTPUT_ALREADY_EXISTS')
+              code,stop,p=run(stage,['/usr/bin/python3','-u',script]+args,root,verify=False)
+              try:a=assess_example(folder,p,required)
+              except (StageFailure,ValueError,OSError) as e:a={'smoke_motion_log_criteria_met':False,'validation_error':redact(str(e))}
+              a.update({'exit_code':code,'guard_stop':stop,'args':args,'upstream_script':script,'full_smoke_completed_geometry_not_certified':code==0 and stop is None and a.get('complete_full_smoke_output_sequence',False)})
+              result[stage+'_validation']=a;return a
+          def export_notices_and_module(module):
+              # Public module distribution is separately opt-in. Copy source and each dependency's actual notices only, not source tree or inputs.
+              if not WANT_MODULE:return
+              notices=OUT/'LICENSES';notices.mkdir()
+              roots={'cipc':SRC,'pybind11':SRC/'Externals/pybind11-master','flat_hash_map':SRC/'Externals/flat_hash_map','meta':SRC/'Externals/meta',**{k:BUILD/(k+'-src') for k in LOCKS}}
+              missing=[]
+              for label,root in roots.items():
+                  # Limit scan to publicly cloned trees, exclude generated build in source root; top-level license first.
+                  candidates=[p for p in root.iterdir() if p.is_file() and re.match(r'(?i)^(license|licence|copying|notice|copyright)([._-].*)?$',p.name)] if root.is_dir() else []
+                  if not candidates:missing.append(label);continue
+                  target=notices/label;target.mkdir()
+                  for p in candidates:
+                      require(p.stat().st_size<1024*1024,'NOTICE_TOO_LARGE');shutil.copyfile(p,target/p.name)
+              for pkg in ('libeigen3-dev','libboost-dev','freeglut3-dev','libgmp3-dev','libstdc++6','libgcc-s1'):
+                  doc=P('/usr/share/doc')/pkg/'copyright'
+                  if doc.is_file():shutil.copyfile(doc,notices/(pkg+'.copyright'))
+                  else:missing.append(pkg)
+              if missing:result['binary_export']='WITHHELD_MISSING_NOTICE';result['missing_notice_groups']=missing;return
+              if module.stat().st_size>180*1024**2:result['binary_export']='WITHHELD_SIZE_CAP';return
+              check_idle();shutil.copyfile(module,OUT/module.name);result['binary_export']='COPIED_PUBLIC_MODULE';result['module_export_sha256']=sha(OUT/module.name)
+          rc=1
+          try:
+              total,avail,disk=resources();cpu=len(os.sched_getaffinity(0));osrel=P('/etc/os-release').read_text()
+              flags=set(re.search(r'^flags\s*:\s*(.*)$',P('/proc/cpuinfo').read_text(),re.M).group(1).split())
+              result['runner']={'os':'ubuntu-22.04' if 'VERSION_ID="22.04"' in osrel else 'unexpected','cpu_affinity_count':cpu,'mem_total_bytes':total,'mem_available_bytes':avail,'disk_free_bytes':disk,'python':sys.version.split()[0],'required_cpu_flags_present':all(x in flags for x in ('avx2','fma','bmi2'))}
+              require(result['runner']['os']=='ubuntu-22.04' and sys.version_info[:2]==(3,10) and cpu>=4 and total>=14*GIB and disk>=6*GIB and result['runner']['required_cpu_flags_present'],'RUNNER_PREFLIGHT_FAILED')
+              pkgs=['cmake','g++','make','git','python3-distutils','python3-dev','python3-pip','python3-pybind11','python3-numpy','zlib1g-dev','libboost-all-dev','libeigen3-dev','freeglut3-dev','libgmp3-dev','binutils']
+              run('apt_update',['sudo','-n','apt-get','update','-qq'],root=True)
+              run('apt_install',['sudo','-n','apt-get','install','-y','--no-install-recommends']+pkgs,root=True)
+              _,_,p=run('apt_versions',['dpkg-query','-W','-f=${Package}=${Version}\\n']+pkgs);result['apt_versions']=p.read_text().splitlines()
+              _,_,p=run('python_dependency_abi',['/usr/bin/python3','-c','import numpy; print(numpy.__version__)']);result['numpy_version']=p.read_text().strip()
+              SRC.mkdir();run('git_init',['git','init','-q'],SRC);run('source_fetch',['git','fetch','--depth=1',UPSTREAM,SOURCE],SRC);run('source_checkout',['git','checkout','--detach','FETCH_HEAD'],SRC)
+              require(git_text('source_head',['rev-parse','HEAD'],SRC)==SOURCE,'SOURCE_SHA_MISMATCH');require(not git_text('source_clean',['status','--porcelain'],SRC),'SOURCE_NOT_CLEAN')
+              upstream_license=next((p for p in (SRC/'LICENSE',SRC/'LICENSE.txt') if p.is_file()),None);require(upstream_license is not None and upstream_license.stat().st_size<1024*1024,'UPSTREAM_LICENSE_MISSING_OR_TOO_LARGE');shutil.copyfile(upstream_license,OUT/'public-upstream-license.txt')
+              patch_source()
+              run('configure',['cmake','-S','.','-B','build','-DCMAKE_BUILD_TYPE=Release','-DLINEAR_SOLVER=EIGEN','-DCMAKE_DISABLE_FIND_PACKAGE_CUDA=ON','-DENABLE_AMGCL_CUDA=OFF','-DPYTHON_EXECUTABLE=/usr/bin/python3','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'],SRC)
+              for name,(url,commit) in LOCKS.items():
+                  d=BUILD/(name+'-src');require(d.is_dir(),'DEP_SOURCE_MISSING_'+name)
+                  require(git_text('dep_'+name,['rev-parse','HEAD'],d)==commit,'DEP_SHA_MISMATCH_'+name)
+                  actual_url=git_text('dep_url_'+name,['remote','get-url','origin'],d);require(actual_url.rstrip('/').removesuffix('.git')==url.rstrip('/').removesuffix('.git'),'DEP_ORIGIN_MISMATCH_'+name)
+              verify_cache_and_flags()
+              run('build_JGSL',['cmake','--build','build','--target','JGSL','--parallel','1','--verbose'],SRC)
+              mods=list(BUILD.glob('JGSL*.so'));require(len(mods)==1 and mods[0].is_file() and mods[0].stat().st_size>0,'MODULE_MISSING_OR_AMBIGUOUS');module=mods[0]
+              _,_,p=run('import_JGSL',['/usr/bin/python3','-c','import JGSL; print("JGSL_IMPORT_OK")'],BUILD);require('JGSL_IMPORT_OK' in p.read_text(),'MODULE_IMPORT_NOT_CONFIRMED')
+              _,_,p=run('module_ldd',['ldd',module.name],BUILD);require('not found' not in p.read_text(),'MODULE_DEPENDENCY_NOT_FOUND')
+              _,_,q=run('compiler_version',['g++','--version']);result['abi']={'python':sys.version.split()[0],'soabi':sysconfig.get_config_var('SOABI'),'extension_suffix':sysconfig.get_config_var('EXT_SUFFIX'),'machine':os.uname().machine,'compiler_first_line':redact(q.read_text().splitlines()[0]),'module_filename':module.name,'module_bytes':module.stat().st_size,'module_sha256':sha(module),'ldd':[redact(l) for l in p.read_text().splitlines()]}
+              result['build_phase_elapsed_seconds']=round(time.monotonic()-T0,3)
+              check_idle();SMOKE_START=time.monotonic();PHASE='official_smoke';PHASE_DEADLINE=min(DEADLINE,SMOKE_START+25*60)
+              result['smoke_phase_budget_seconds']=round(PHASE_DEADLINE-SMOKE_START,3)
+              a=run_example('membrane','11_membrane_locking.py',['0','0','21','0.01','1'],50)
+              result['membrane_status']='COMPLETED_50_FRAMES_GEOMETRY_NOT_CERTIFIED' if a['full_smoke_completed_geometry_not_certified'] else 'INCOMPLETE_SMOKE_GEOMETRY_NOT_CERTIFIED';require(a['full_smoke_completed_geometry_not_certified'],'MEMBRANE_50_FRAME_SMOKE_INCOMPLETE')
+              rc=0;result['status']='PRIMARY_PUBLIC_SMOKE_COMPLETED_GEOMETRY_NOT_CERTIFIED'
+              # Optional official public script, same small supported square21 CLI parameter; never retry a failed stage.
+              if min(DEADLINE,PHASE_DEADLINE)-time.monotonic()>=120:
+                  b=run_example('rotating_sphere','6_cloth_on_rotating_sphere.py',['0','0','21','0.01','0.1'],100)
+                  result['rotating_sphere_status']='COMPLETED_100_FRAMES_GEOMETRY_NOT_CERTIFIED' if b['full_smoke_completed_geometry_not_certified'] else ('PARTIAL_SMOKE_EVIDENCE_GT_1S_GEOMETRY_NOT_CERTIFIED' if b.get('smoke_motion_log_criteria_met') and b.get('simulated_output_time_s',0)>1 else 'INCOMPLETE_SMOKE_OR_INSUFFICIENT_TIME_GEOMETRY_NOT_CERTIFIED')
+              else: result['rotating_sphere_status']='SKIPPED_BUDGET_LT_120S'
+              if WANT_MODULE:
+                  if min(DEADLINE,PHASE_DEADLINE)-time.monotonic()>15:export_notices_and_module(module)
+                  else:result['binary_export']='WITHHELD_TIME_BUDGET'
+          except (StageFailure,OSError,ValueError,KeyError,IndexError,subprocess.SubprocessError) as e:
+              result['failure']=redact(str(e));
+              if rc:result['status']='SMOKE_INCOMPLETE_GEOMETRY_NOT_CERTIFIED'
+              else:result['optional_stage_failure']=True
+          finally:
+              result['elapsed_seconds']=round(time.monotonic()-T0,3)
+              if PHASE=='official_smoke':result['smoke_phase_elapsed_seconds']=round(time.monotonic()-SMOKE_START,3)
+              result['final_phase']=PHASE
+              (OUT/'public-results.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n')
+              (OUT/'public-diagnostics.log').write_text('\n\n'.join(log_excerpt)+'\n')
+              # Public Actions logs retain actual bounded failure excerpts and JSON even if no artifact storage is enabled.
+              print('PUBLIC_RESULTS',json.dumps(result,sort_keys=True),flush=True)
+              print('PUBLIC_DIAGNOSTICS', '\n\n'.join(log_excerpt),flush=True)
+              # Fail closed: do not send unbounded artifacts. Optional artifact must remain <=200 MiB.
+              size=sum(p.stat().st_size for p in OUT.rglob('*') if p.is_file());print('PUBLIC_ARTIFACT_BYTES',size,flush=True)
+              if size>200*1024**2:
+                  for p in OUT.glob('JGSL*.so'):p.unlink()
+                  result['binary_export']='WITHHELD_ARTIFACT_CAP'
+                  (OUT/'public-results.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n')
+                  print('PUBLIC_BINARY_WITHHELD_CAP',flush=True)
+              if sum(p.stat().st_size for p in OUT.rglob('*') if p.is_file())>200*1024**2:sys.exit(1)
+              if WANT_ART:
+                  with open(os.environ['GITHUB_OUTPUT'],'a') as github_output:github_output.write('artifact_ready=true\n')
+          sys.exit(rc)
+          PY
+      - name: Optional bounded public diagnostics artifact
+        if: ${{ always() && !cancelled() && inputs.export_artifact && steps.ci.outputs.artifact_ready == 'true' && github.event.repository.visibility == 'public' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cipc-public-smoke-results
+          path: |
+            /tmp/cipc-public-smoke-results/public-results.json
+            /tmp/cipc-public-smoke-results/public-diagnostics.log
+            /tmp/cipc-public-smoke-results/public-build-options.diff
+            /tmp/cipc-public-smoke-results/public-upstream-license.txt
+            /tmp/cipc-public-smoke-results/LICENSES/**
+            /tmp/cipc-public-smoke-results/JGSL*.so
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 6
+          include-hidden-files: false
